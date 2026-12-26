@@ -1,6 +1,7 @@
 
 import re
 from pathlib import Path
+from functools import lru_cache
 
 import chromadb
 from sentence_transformers import SentenceTransformer
@@ -48,11 +49,12 @@ def get_chroma_collection():
 # -----------------------------------------
 # 3. LOAD EMBEDDING MODEL
 # -----------------------------------------
-
+@lru_cache(maxsize=1)
 def get_embedding_model():
 
     model = SentenceTransformer(
-        "all-MiniLM-L6-v2"
+        "all-MiniLM-L6-v2",
+        device="cpu"
     )
 
     return model
