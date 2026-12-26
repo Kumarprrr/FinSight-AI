@@ -4,7 +4,6 @@ from pathlib import Path
 from functools import lru_cache
 
 import chromadb
-from sentence_transformers import SentenceTransformer
 from openai import OpenAI
 
 from config import (
@@ -51,6 +50,7 @@ def get_chroma_collection():
 # -----------------------------------------
 @lru_cache(maxsize=1)
 def get_embedding_model():
+    from sentence_transformers import SentenceTransformer
 
     model = SentenceTransformer(
         "all-MiniLM-L6-v2",
