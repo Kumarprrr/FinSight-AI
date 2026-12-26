@@ -1,10 +1,13 @@
 
+import os
 import re
 from pathlib import Path
 from functools import lru_cache
 
 import chromadb
 from openai import OpenAI
+from google import genai
+from google.genai import types
 
 from config import (
     LLM_API_KEY,
@@ -31,6 +34,13 @@ VECTOR_DB_PATH = BASE_DIR / "data" / "processed" / "chroma_db"
 # 2. LOAD CHROMADB
 # -----------------------------------------
 
+# Use a separate collection because Gemini produces
+# 3072-dimensional embeddings, unlike the old model's 384.
+
+COLLECTION_NAME = "finsight_company_filings_gemini"
+
+
+@lru_cache(maxsize=1)
 def get_chroma_collection():
 
     client = chromadb.PersistentClient(
@@ -38,7 +48,7 @@ def get_chroma_collection():
     )
 
     collection = client.get_or_create_collection(
-        name="finsight_company_filings",
+        name=COLLECTION_NAME,
         metadata={"hnsw:space": "cosine"}
     )
 
@@ -46,24 +56,86 @@ def get_chroma_collection():
 
 
 # -----------------------------------------
-# 3. LOAD EMBEDDING MODEL
+# 3. GEMINI EMBEDDING API
 # -----------------------------------------
-@lru_cache(maxsize=1)
-def get_embedding_model():
-    from sentence_transformers import SentenceTransformer
 
-    model = SentenceTransformer(
-        "all-MiniLM-L6-v2",
-        device="cpu"
+EMBEDDING_MODEL = "gemini-embedding-001"
+
+EMBEDDING_DIMENSION = 3072
+
+
+@lru_cache(maxsize=1)
+def get_embedding_client():
+
+    gemini_api_key = os.getenv("GEMINI_API_KEY")
+
+    if not gemini_api_key:
+        raise ValueError(
+            "GEMINI_API_KEY is missing. "
+            "Add it to your environment variables."
+        )
+
+    return genai.Client(
+        api_key=gemini_api_key
     )
 
-    return model
+
+def generate_embeddings(
+    texts,
+    task_type="RETRIEVAL_DOCUMENT"
+):
+
+    if isinstance(texts, str):
+        texts = [texts]
+
+    if not texts:
+        return []
+
+    client = get_embedding_client()
+
+    all_embeddings = []
+
+    # Small batches reduce peak memory on Render Free.
+    batch_size = 4
+
+    for start in range(0, len(texts), batch_size):
+
+        batch = texts[start:start + batch_size]
+
+        response = client.models.embed_content(
+            model=EMBEDDING_MODEL,
+            contents=batch,
+            config=types.EmbedContentConfig(
+                task_type=task_type,
+                output_dimensionality=EMBEDDING_DIMENSION
+            )
+        )
+
+        if not response.embeddings:
+            raise ValueError(
+                "Gemini returned empty embeddings."
+            )
+
+        batch_embeddings = [
+            embedding.values
+            for embedding in response.embeddings
+        ]
+
+        all_embeddings.extend(batch_embeddings)
+
+    if len(all_embeddings) != len(texts):
+        raise ValueError(
+            "Gemini embedding count does not match input count."
+        )
+
+    return all_embeddings
 
 
 # -----------------------------------------
 # 4. CREATE LLM CLIENT
 # -----------------------------------------
 
+@lru_cache(maxsize=1)
 def get_llm_client():
 
     if not LLM_API_KEY or not LLM_BASE_URL:
@@ -88,8 +160,6 @@ def get_llm_client():
 def retrieve_documents(question: str, ticker: str):
 
     _, collection = get_chroma_collection()
-
-    model = get_embedding_model()
 
     question_lower = question.lower()
 
@@ -125,12 +195,13 @@ def retrieve_documents(question: str, ticker: str):
     )
 
     # -----------------------------------------
-    # CREATE QUESTION EMBEDDING
+    # CREATE GEMINI QUESTION EMBEDDING
     # -----------------------------------------
 
-    question_embedding = model.encode(
-        question
-    ).tolist()
+    question_embedding = generate_embeddings(
+        [question],
+        task_type="RETRIEVAL_QUERY"
+    )[0]
 
     # Retrieve more chunks for total-assets questions.
     n_results = 50 if total_assets_question else 15
@@ -169,41 +240,51 @@ def retrieve_documents(question: str, ticker: str):
 
     if total_assets_question:
 
-        all_company_documents = collection.get(
-            where={"Ticker": ticker.upper()},
-            include=["documents", "metadatas"]
-        )
-
         existing_documents = {
             item["document"]
             for item in retrieved_items
         }
 
         asset_row_pattern = re.compile(
-            r"\btotal\s+assets\s*\$",
+            r"\\btotal\\s+assets\\s*\\$",
             re.IGNORECASE
         )
 
-        for document, metadata in zip(
-            all_company_documents.get("documents") or [],
-            all_company_documents.get("metadatas") or []
-        ):
+        # Read filing chunks page by page instead of loading the whole
+        # company's document set into memory at once.
+        page_size = 100
+        offset = 0
 
-            if not document:
-                continue
+        while True:
+            page = collection.get(
+                where={"Ticker": ticker.upper()},
+                include=["documents", "metadatas"],
+                limit=page_size,
+                offset=offset,
+            )
 
-            # Find actual total-assets financial statement rows.
-            if asset_row_pattern.search(document):
+            page_documents = page.get("documents") or []
+            page_metadatas = page.get("metadatas") or []
 
-                if document not in existing_documents:
+            for document, metadata in zip(page_documents, page_metadatas):
+                if not document:
+                    continue
 
-                    retrieved_items.append({
-                        "document": document,
-                        "metadata": metadata or {},
-                        "distance": 0.0
-                    })
+                if asset_row_pattern.search(document):
+                    if document not in existing_documents:
+                        retrieved_items.append({
+                            "document": document,
+                            "metadata": metadata or {},
+                            "distance": 0.0
+                        })
+                        existing_documents.add(document)
 
-                    existing_documents.add(document)
+            if len(page_documents) < page_size:
+                break
+
+            offset += len(page_documents)
+            del page_documents, page_metadatas, page
+
 
     # -----------------------------------------
     # RANK FINANCIAL STATEMENT CHUNKS
@@ -214,10 +295,6 @@ def retrieve_documents(question: str, ticker: str):
         document = item["document"].lower()
 
         score = 0
-
-        # -------------------------------------
-        # TOTAL ASSETS PRIORITY
-        # -------------------------------------
 
         if total_assets_question:
 
@@ -240,20 +317,14 @@ def retrieve_documents(question: str, ticker: str):
             if "balance sheet" in document:
                 score += 10
 
-            # Avoid segment-level asset information.
             if "segment" in document and "total assets" in document:
                 score -= 20
 
-            # Avoid unrelated income statement chunks.
             if "consolidated statements of income" in document:
                 score -= 15
 
             if "consolidated statements of operations" in document:
                 score -= 15
-
-        # -------------------------------------
-        # CONSOLIDATED INCOME STATEMENT PRIORITY
-        # -------------------------------------
 
         if not total_assets_question:
 
@@ -269,10 +340,6 @@ def retrieve_documents(question: str, ticker: str):
             if "consolidated statement of operations" in document:
                 score += 15
 
-        # -------------------------------------
-        # TOTAL REVENUE PRIORITY
-        # -------------------------------------
-
         if total_revenue_question:
 
             if "revenue $" in document:
@@ -287,16 +354,11 @@ def retrieve_documents(question: str, ticker: str):
             if "year ended" in document:
                 score += 5
 
-            # Avoid confusing segment revenue with total revenue.
             if "revenue by end market" in document:
                 score -= 12
 
             if "revenue by reportable segment" in document:
                 score -= 8
-
-        # -------------------------------------
-        # GENERAL FINANCIAL KEYWORDS
-        # -------------------------------------
 
         financial_keywords = [
             "total net sales",
@@ -313,7 +375,6 @@ def retrieve_documents(question: str, ticker: str):
             if keyword in document:
                 score += 2
 
-        # Lower vector distance means better similarity.
         return (
             score,
             -item["distance"]
@@ -370,14 +431,6 @@ def get_rag_answer(
     ticker: str,
     conversation_history: list[dict] | None = None,
 ):
-    """
-    Generate financial answers using:
-
-    1. Structured SEC Company Facts.
-    2. Existing ChromaDB filing retrieval.
-    3. Groq or OpenRouter LLM.
-    4. Previous conversation history for follow-up questions.
-    """
 
     ticker = ticker.upper().strip()
 
@@ -423,9 +476,6 @@ def get_rag_answer(
         )
 
     except Exception as error:
-
-        # Keep filing-based RAG functionality available
-        # even when SEC Company Facts cannot be retrieved.
 
         print(
             f"Structured financial data unavailable for "
@@ -691,7 +741,6 @@ Provide an accurate answer using the supplied information.
         }
     ]
 
-    # Add previous conversation messages.
     for message in conversation_history[-8:]:
 
         if not isinstance(message, dict):
@@ -713,7 +762,6 @@ Provide an accurate answer using the supplied information.
                 "content": content,
             })
 
-    # Add the current question with its financial context.
     messages.append({
         "role": "user",
         "content": user_message,

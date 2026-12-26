@@ -21,6 +21,11 @@ from dotenv import load_dotenv
 
 # 1. APPLICATION CONFIGURATION
 
+BACKEND_URL = os.getenv(
+    "BACKEND_URL",
+    "https://finsight-ai-backend-unks.onrender.com"
+).rstrip("/")
+
 PROJECT_PATH = Path(__file__).resolve().parent
 DATA_PATH = PROJECT_PATH / "data"
 FILINGS_FOLDER = DATA_PATH / "raw" / "sec_filings"
@@ -1031,7 +1036,7 @@ def ensure_company_ready(
     ticker = str(company["Ticker"]).upper().strip()
 
     response = requests.post(
-        "http://127.0.0.1:8000/companies/prepare",
+        f"{BACKEND_URL}/companies/prepare",
         json={
             "ticker": ticker,
             "force_refresh": force_refresh,
@@ -1405,7 +1410,7 @@ def generate_comparison_summary(
     )
 
     response = requests.post(
-        "http://127.0.0.1:8000/comparison/summary",
+        f"{BACKEND_URL}/comparison/summary",
         json={
             "comparison_data": comparison_data,
             "company_names": company_names,
@@ -1920,7 +1925,7 @@ elif page == "Company Research":
         # Get filing status through FastAPI
         try:
             filing_response = requests.get(
-                f"http://127.0.0.1:8000/companies/{company['Ticker']}/filing-status",
+                f"{BACKEND_URL}/companies/{company['Ticker']}/filing-status",
                 timeout=30,
             )
             filing_response.raise_for_status()
@@ -2054,7 +2059,7 @@ elif page == "Company Research":
                     "Refreshing company facts and annual SEC filing..."
                 ):
                     refresh_response = requests.post(
-                        "http://127.0.0.1:8000/companies/prepare",
+                        f"{BACKEND_URL}/companies/prepare",
                         json={
                             "ticker": company["Ticker"],
                             "force_refresh": True,
@@ -2364,7 +2369,7 @@ elif page == "Risk Analysis":
                 with st.spinner(f"Retrieving {ticker} filing evidence and preparing the risk analysis..."):
 
                     response = requests.post(
-                        "http://127.0.0.1:8000/risk/analyze",
+                        f"{BACKEND_URL}/risk/analyze",
                         json={
                             "ticker": ticker
                         },
@@ -2464,7 +2469,7 @@ elif page == "AI Financial Assistant":
                 with st.spinner("FinSight AI is analyzing SEC filing information..."):
 
                     response = requests.post(
-                        "http://127.0.0.1:8000/ask",
+                        f"{BACKEND_URL}/ask",
                         json={"question": backend_question,"history": chat_history[-8:],},
                         timeout=120,
                     )
@@ -2534,3 +2539,5 @@ st.markdown(
     """,
     unsafe_allow_html=True,
 )
+
+

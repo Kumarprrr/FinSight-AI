@@ -7,8 +7,8 @@ pandas
 numpy
 beautifulsoup4
 chromadb
-sentence-transformers
 openai
 requests
 plotly
 streamlit
+google-genai

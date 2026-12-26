@@ -2,6 +2,9 @@
 from __future__ import annotations
 
 import re
+import pickle
+import tempfile
+from html.parser import HTMLParser
 from pathlib import Path
 from typing import Any
 
@@ -20,7 +23,7 @@ from services.financial_service import (
 
 from services.rag_service import (
     get_chroma_collection,
-    get_embedding_model,
+    generate_embeddings,
 )
 
 
@@ -48,6 +51,10 @@ ANNUAL_FILING_FORMS = {
     "40-F",
     "40-F/A",
 }
+
+
+# Small batches help keep peak memory below Render Free's 512 MB limit.
+INDEX_BATCH_SIZE = 4
 
 
 # -----------------------------------------
@@ -249,67 +256,71 @@ def find_latest_annual_filing(
 # 5. EXTRACT SEC FILING TEXT CHUNKS
 # -----------------------------------------
 
-def extract_filing_chunks(
-    file_path: Path,
-) -> list[str]:
-    """Convert an SEC HTML filing into overlapping text chunks."""
+class _SECTextParser(HTMLParser):
+    """Extract filing text incrementally without building a full HTML tree."""
 
-    with file_path.open(
-        "r",
-        encoding="utf-8",
-        errors="ignore",
-    ) as file:
+    def __init__(self):
+        super().__init__(convert_charrefs=True)
+        self.buffer = ""
+        self.skip_tag = None
 
-        soup = BeautifulSoup(
-            file.read(),
-            "html.parser",
-        )
+    def handle_starttag(self, tag, attrs):
+        tag = tag.lower()
+        if self.skip_tag is None and tag in {"script", "style", "ix:header"}:
+            self.skip_tag = tag
 
-    for element in soup([
-        "script",
-        "style",
-        "ix:header",
-    ]):
+    def handle_endtag(self, tag):
+        if self.skip_tag == tag.lower():
+            self.skip_tag = None
 
-        element.decompose()
+    def handle_data(self, data):
+        if self.skip_tag is not None:
+            return
 
-    filing_text = " ".join(
-        soup.get_text(
-            separator=" ",
-            strip=True,
-        ).split()
-    )
+        cleaned = re.sub(r"\\s+", " ", data).strip()
+        if cleaned:
+            if self.buffer and not self.buffer.endswith(" "):
+                self.buffer += " "
+            self.buffer += cleaned
 
-    if not filing_text:
 
-        raise ValueError(
-            f"No readable text could be extracted from {file_path.name}."
-        )
+def iter_filing_chunks(file_path: Path):
+    """Yield overlapping SEC filing chunks while reading the HTML in blocks."""
 
     chunk_size = 1000
-
     chunk_overlap = 200
-
     step = chunk_size - chunk_overlap
+    parser = _SECTextParser()
 
-    chunks = [
-        filing_text[start:start + chunk_size]
+    with file_path.open("r", encoding="utf-8", errors="ignore") as file:
+        while True:
+            html_block = file.read(256 * 1024)
+            if not html_block:
+                break
 
-        for start in range(
-            0,
-            len(filing_text),
-            step,
-        )
+            parser.feed(html_block)
 
-        if filing_text[start:start + chunk_size].strip()
-    ]
+            while len(parser.buffer) >= chunk_size:
+                chunk = parser.buffer[:chunk_size].strip()
+                if chunk:
+                    yield chunk
+                parser.buffer = parser.buffer[step:]
 
+    parser.close()
+
+    remaining = parser.buffer.strip()
+    if remaining:
+        yield remaining
+
+
+def extract_filing_chunks(file_path: Path) -> list[str]:
+    """Return all filing chunks (kept for backward compatibility)."""
+
+    chunks = list(iter_filing_chunks(file_path))
     if not chunks:
-
         raise ValueError(
-            f"No text chunks were created from {file_path.name}."
+            f"No readable text chunks could be extracted from {file_path.name}."
         )
-
     return chunks
 
 
@@ -422,63 +433,106 @@ def index_company_filing(
             f"Downloaded latest {filing_form} from SEC EDGAR"
         )
 
-    # Extract filing text.
-    chunks = extract_filing_chunks(file_path)
+    # Stage small embedding batches on temporary disk instead of retaining
+    # every 3072-dimensional embedding in RAM.
+    _, collection = get_chroma_collection()
+    existing_chunk_count = get_company_chunk_count(collection, ticker)
 
-    # Generate embeddings using the existing model.
-    model = get_embedding_model()
+    chunk_count = 0
+    inserted_ids = []
 
-    embeddings = model.encode(
-        chunks,
-        batch_size=64,
-        show_progress_bar=False,
-    ).tolist()
+    with tempfile.TemporaryFile(mode="w+b") as staging_file:
+        batch_documents = []
 
-    # Delete old company chunks only after new embeddings succeed.
-    if (
-        force_download
-        and get_company_chunk_count(collection, ticker)
-    ):
+        def stage_batch(documents, first_chunk_number):
+            embeddings = generate_embeddings(
+                documents,
+                task_type="RETRIEVAL_DOCUMENT",
+            )
 
-        collection.delete(
-            where={"Ticker": ticker}
-        )
+            if len(embeddings) != len(documents):
+                raise ValueError(
+                    f"Embedding count mismatch for {ticker}: "
+                    f"{len(embeddings)} embeddings for {len(documents)} chunks."
+                )
 
-    chunk_ids = [
-        f"{ticker}_{accession}_chunk_{index}"
+            ids = [
+                f"{ticker}_{accession}_chunk_{first_chunk_number + offset}"
+                for offset in range(len(documents))
+            ]
 
-        for index in range(
-            1,
-            len(chunks) + 1,
-        )
-    ]
+            metadatas = [
+                {
+                    "Ticker": ticker,
+                    "Company_Name": company["Company_Name"],
+                    "File_Name": file_name,
+                    "Chunk_ID": first_chunk_number + offset,
+                    "Filing_Form": filing_form,
+                    "Filing_Date": filing_date,
+                }
+                for offset in range(len(documents))
+            ]
 
-    metadatas = [
-        {
-            "Ticker": ticker,
-            "Company_Name": company["Company_Name"],
-            "File_Name": file_name,
-            "Chunk_ID": index,
-            "Filing_Form": filing_form,
-            "Filing_Date": filing_date,
-        }
+            pickle.dump(
+                (ids, documents, embeddings, metadatas),
+                staging_file,
+                protocol=pickle.HIGHEST_PROTOCOL,
+            )
 
-        for index in range(
-            1,
-            len(chunks) + 1,
-        )
-    ]
+        for chunk in iter_filing_chunks(file_path):
+            batch_documents.append(chunk)
 
-    collection.upsert(
-        ids=chunk_ids,
-        documents=chunks,
-        embeddings=embeddings,
-        metadatas=metadatas,
-    )
+            if len(batch_documents) >= INDEX_BATCH_SIZE:
+                stage_batch(batch_documents, chunk_count + 1)
+                chunk_count += len(batch_documents)
+                batch_documents = []
+
+        if batch_documents:
+            stage_batch(batch_documents, chunk_count + 1)
+            chunk_count += len(batch_documents)
+            batch_documents = []
+
+        if chunk_count == 0:
+            raise ValueError(
+                f"No text chunks were created from {file_path.name}."
+            )
+
+        # Replace old indexed chunks only after all new embeddings succeeded.
+        if force_download and existing_chunk_count:
+            collection.delete(where={"Ticker": ticker})
+
+        # Replay staged batches into ChromaDB one batch at a time.
+        staging_file.seek(0)
+
+        try:
+            while True:
+                try:
+                    ids, documents, embeddings, metadatas = pickle.load(staging_file)
+                except EOFError:
+                    break
+
+                collection.upsert(
+                    ids=ids,
+                    documents=documents,
+                    embeddings=embeddings,
+                    metadatas=metadatas,
+                )
+
+                inserted_ids.extend(ids)
+
+                del ids, documents, embeddings, metadatas
+
+        except Exception:
+            if inserted_ids:
+                try:
+                    collection.delete(ids=inserted_ids)
+                except Exception:
+                    pass
+            raise
 
     return (
         filing_status,
-        len(chunks),
+        chunk_count,
         file_name,
     )
 
