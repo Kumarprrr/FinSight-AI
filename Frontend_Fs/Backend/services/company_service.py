@@ -277,7 +277,7 @@ class _SECTextParser(HTMLParser):
         if self.skip_tag is not None:
             return
 
-        cleaned = re.sub(r"\\s+", " ", data).strip()
+        cleaned = re.sub(r"\s+", " ", data).strip()
         if cleaned:
             if self.buffer and not self.buffer.endswith(" "):
                 self.buffer += " "
@@ -434,7 +434,7 @@ def index_company_filing(
         )
 
     # Stage small embedding batches on temporary disk instead of retaining
-    # every 3072-dimensional embedding in RAM.
+    # every 1024-dimensional embedding in RAM.
     _, collection = get_chroma_collection()
     existing_chunk_count = get_company_chunk_count(collection, ticker)
 

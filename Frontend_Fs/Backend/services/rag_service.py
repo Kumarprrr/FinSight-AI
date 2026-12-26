@@ -6,8 +6,6 @@ from functools import lru_cache
 
 import chromadb
 from openai import OpenAI
-from google import genai
-from google.genai import types
 
 from config import (
     LLM_API_KEY,
@@ -34,10 +32,10 @@ VECTOR_DB_PATH = BASE_DIR / "data" / "processed" / "chroma_db"
 # 2. LOAD CHROMADB
 # -----------------------------------------
 
-# Use a separate collection because Gemini produces
-# 3072-dimensional embeddings, unlike the old model's 384.
+# Use a separate collection for Jina's 1024-dimensional vectors.
+# Do not mix these vectors with the previous Gemini collection.
 
-COLLECTION_NAME = "finsight_company_filings_gemini"
+COLLECTION_NAME = "finsight_company_filings_jina_v5_small"
 
 
 @lru_cache(maxsize=1)
@@ -56,27 +54,32 @@ def get_chroma_collection():
 
 
 # -----------------------------------------
-# 3. GEMINI EMBEDDING API
+# 3. JINA EMBEDDING API
 # -----------------------------------------
 
-EMBEDDING_MODEL = "gemini-embedding-001"
+EMBEDDING_MODEL = "jina-embeddings-v5-text-small"
 
-EMBEDDING_DIMENSION = 3072
+EMBEDDING_DIMENSION = 1024
+
+JINA_BASE_URL = "https://api.jina.ai/v1"
 
 
 @lru_cache(maxsize=1)
 def get_embedding_client():
 
-    gemini_api_key = os.getenv("GEMINI_API_KEY")
+    jina_api_key = os.getenv("JINA_API_KEY")
 
-    if not gemini_api_key:
+    if not jina_api_key:
         raise ValueError(
-            "GEMINI_API_KEY is missing. "
+            "JINA_API_KEY is missing. "
             "Add it to your environment variables."
         )
 
-    return genai.Client(
-        api_key=gemini_api_key
+    return OpenAI(
+        api_key=jina_api_key,
+        base_url=JINA_BASE_URL,
+        timeout=90,
+        max_retries=2,
     )
 
 
@@ -91,41 +94,70 @@ def generate_embeddings(
     if not texts:
         return []
 
+    # Keep the existing function signature so company_service.py
+    # can continue calling this function without changes.
+    task_mapping = {
+        "RETRIEVAL_DOCUMENT": "retrieval.passage",
+        "RETRIEVAL_QUERY": "retrieval.query",
+        "retrieval.passage": "retrieval.passage",
+        "retrieval.query": "retrieval.query",
+    }
+
+    jina_task = task_mapping.get(task_type)
+
+    if jina_task is None:
+        raise ValueError(
+            f"Unsupported Jina embedding task: {task_type}"
+        )
+
     client = get_embedding_client()
 
     all_embeddings = []
 
-    # Small batches reduce peak memory on Render Free.
-    batch_size = 4
+    # Keep batches moderate for the Render Free memory limit.
+    # company_service.py can pass larger batches later to reduce RPM usage.
+    batch_size = 32
 
     for start in range(0, len(texts), batch_size):
 
         batch = texts[start:start + batch_size]
 
-        response = client.models.embed_content(
+        response = client.embeddings.create(
             model=EMBEDDING_MODEL,
-            contents=batch,
-            config=types.EmbedContentConfig(
-                task_type=task_type,
-                output_dimensionality=EMBEDDING_DIMENSION
-            )
+            input=batch,
+            dimensions=EMBEDDING_DIMENSION,
+            extra_body={"task": jina_task},
         )
 
-        if not response.embeddings:
+        if not response.data:
             raise ValueError(
-                "Gemini returned empty embeddings."
+                "Jina returned empty embeddings."
             )
 
+        # Sort by the API-provided input index to preserve the
+        # exact relationship between each text and its vector.
+        batch_data = sorted(
+            response.data,
+            key=lambda item: item.index,
+        )
+
         batch_embeddings = [
-            embedding.values
-            for embedding in response.embeddings
+            item.embedding
+            for item in batch_data
         ]
+
+        for embedding in batch_embeddings:
+            if len(embedding) != EMBEDDING_DIMENSION:
+                raise ValueError(
+                    "Jina returned an unexpected embedding dimension. "
+                    f"Expected {EMBEDDING_DIMENSION}, got {len(embedding)}."
+                )
 
         all_embeddings.extend(batch_embeddings)
 
     if len(all_embeddings) != len(texts):
         raise ValueError(
-            "Gemini embedding count does not match input count."
+            "Jina embedding count does not match input count."
         )
 
     return all_embeddings
@@ -195,7 +227,7 @@ def retrieve_documents(question: str, ticker: str):
     )
 
     # -----------------------------------------
-    # CREATE GEMINI QUESTION EMBEDDING
+    # CREATE JINA QUESTION EMBEDDING
     # -----------------------------------------
 
     question_embedding = generate_embeddings(
