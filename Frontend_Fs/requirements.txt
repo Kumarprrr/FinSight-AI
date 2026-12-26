@@ -1,0 +1,14 @@
+fastapi
+uvicorn
+jinja2
+python-dotenv
+pydantic
+pandas
+numpy
+beautifulsoup4
+chromadb
+sentence-transformers
+openai
+requests
+plotly
+streamlit
